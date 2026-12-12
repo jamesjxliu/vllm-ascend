@@ -1551,7 +1551,30 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         shared_config = get_ascend_config().shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
         shared_config = shared_config if isinstance(shared_config, SharedEngramConfig) else None
-        remote_engram = shared_config if shared_config is not None and shared_config.backend in ("a2", "a5") else None
+        remote_engram = (
+            shared_config
+            if shared_config is not None
+            and shared_config.backend in ("a2", "a5")
+            and shared_config.transport == "hixl"
+            else None
+        )
+        standalone_offload = None
+        host_pool = None
+        if shared_config is not None and shared_config.transport == "memfabric":
+            if offload_config is not None:
+                raise ValueError("standalone_pool memfabric transport replaces embedded_pool")
+            if not self.has_engram:
+                raise ValueError("standalone_pool memfabric transport requires Engram layers")
+            if shared_config.backend == "a2" and shared_config.store_url is None:
+                host_pool = shared_config
+            else:
+                standalone_offload = EngramOffloadConfig(
+                    store_url=shared_config.store_url,
+                    world_size=shared_config.world_size,
+                    contribute=False,
+                    timeout_seconds=shared_config.timeout_seconds or 1800,
+                )
+                offload_config = standalone_offload
         remote_reader: RemoteReader | ShardedRemoteReader | None = None
         if remote_engram is not None and self.has_engram:
             if self.engram_layout is None or not cpu_offload or not self.engram_dp_shared_memory:
@@ -1619,7 +1642,17 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     elif native_mxfp8 and vllm_config.quant_config is not None:
                         storage_dtype = torch.float8_e4m3fn
                     storage_dtypes[layer_id] = storage_dtype
-                if offload_config is not None:
+                if host_pool is not None:
+                    from .engram.host_rdma import HostPool
+
+                    if is_dummy_load or len(set(storage_dtypes.values())) != 1:
+                        raise ValueError("Host RDMA requires real Engram tables with a uniform storage dtype")
+                    self.engram_offload_pool = HostPool(
+                        host_pool, self.engram_weight_root, torch.device("npu", torch.npu.current_device()),
+                        next(iter(storage_dtypes.values())), config.engram_layer_ids,
+                    )
+                    self.engram_dp_shared_memory = True
+                elif offload_config is not None:
                     if len(set(storage_dtypes.values())) != 1:
                         raise ValueError("Engram offload requires a uniform storage dtype across tables")
                     self.engram_offload_pool = EngramOffloadPool(
@@ -1628,6 +1661,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                         config.engram_head_dim,
                         next(iter(storage_dtypes.values())),
                         torch.device("npu", torch.npu.current_device()),
+                        standalone=standalone_offload is not None,
+                        capacity=shared_config.capacity if standalone_offload is not None else None,
                     )
                     self.engram_dp_shared_memory = True
                 for slot, (layer_id, rows) in enumerate(zip(config.engram_layer_ids, config.engram_num_embeddings)):

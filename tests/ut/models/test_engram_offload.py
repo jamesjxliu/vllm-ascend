@@ -191,6 +191,7 @@ def test_checkpoint_ownership_is_independent_of_head_partition(monkeypatch, tmp_
 
 def test_load_readiness_propagates_native_failure():
     pool = object.__new__(EngramOffloadPool)
+    pool.standalone = False
     pool.pool = Mock()
     pool.pool.synchronize.side_effect = [-1, 0]
     with pytest.raises(RuntimeError, match="table load synchronization"):
@@ -213,6 +214,7 @@ def test_lookup_bounds_each_chunk(monkeypatch, rows):
     monkeypatch.setattr(torch.npu, "current_stream", lambda _: caller)
     monkeypatch.setattr(torch.npu, "stream", lambda _: nullcontext())
     pool = object.__new__(EngramOffloadPool)
+    pool.capacity = 65536
     pool.device, pool.stream = torch.device("cpu"), Mock()
     pool.tables, pool.rows_per_slot = make_offload_tables([rows], 2)
     pool.dim, pool.weight_bytes, pool.dtype, pool.scale_dtype = 64, 64, torch.int8, torch.float32

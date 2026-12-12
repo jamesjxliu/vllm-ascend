@@ -1,4 +1,4 @@
-# Shared host Engram over HIXL
+# Shared host Engram over HIXL or MemFabric
 
 This opt-in DeepSeek V4.1 backend keeps one immutable Engram table in an external owner process. Independent prefill and decode instances retrieve selected quantized rows over HIXL instead of loading a complete host table per instance. It supports INT8 codes with E8M0 or FP32 scales, and FP8 E4M3 codes with E8M0 scales.
 
@@ -75,6 +75,55 @@ Owner `--listen-port` and `--local-comm-res` are mutually exclusive. Consumers m
 `capacity` is a minimum number of selected rows in one lookup, not a token count. The consumer chooses the larger of 65536, configured capacity, and the maximum batch or graph size multiplied by the largest per-TP single-layer head count, then sends that capacity to the owner on attach. The supported limit is 262144 rows; configurations requiring more fail at startup. Two-layer batches may fall back to per-layer lookup. A single-layer lookup exceeding the negotiated capacity fails locally without retiring the reader and is not split automatically. The consumer allocates a bounded packed-row HBM buffer; the owner allocates a pinned stage of the same capacity per connected reader. Other Engram result/exchange buffers remain additional allocations.
 
 The consumer requires the accompanying core loader change that invokes the model's unused-checkpoint-weight filter before materializing a tensor. Metadata-only parameters alone do not prevent a loader from temporarily loading the full table. The multimodal wrapper forwards this filter too.
+
+## MemFabric Host RDMA on A2
+
+Use this option for a standalone CPU owner with a reachable RoCE host NIC.
+Build a separate CPU-only MemFabric tree with `-DXPU_TYPE=NONE` and
+`-DBUILD_OPEN_ABI=OFF`. On each node, run
+`bash csrc/engram_host_rdma/build.sh /path/to/cpu-build /path/to/lib`.
+Make the resulting adapter and an RDMA-enabled HCOM library available on
+`LD_LIBRARY_PATH` to both processes. Rebuild the adapter on both sides when
+updating the Python bindings. Check the NIC, MTU and locked-memory limit.
+
+Use the same owner arguments as in the A2 RoCE example above, replacing
+`vllm_ascend.shared_engram_rdma` with `vllm_ascend.shared_engram_host_rdma`.
+Use reachable IPv4 addresses with separate control, engine and listen ports.
+The host owner accepts `--device` for CLI compatibility. It does not open an
+NPU. Use `--fabric roce` and omit `--local-comm-res`. Start consumers after
+all owners report `POOL_READY`. For example, for two shards:
+
+```json
+{"engram_config":{"cpu_offload":true,"dp_shared_memory":true,"standalone_pool":{"transport":"memfabric","endpoints":["192.0.2.1:29500","192.0.2.2:29500"],"capacity":65536,"listen_port":29700}}}
+```
+
+Reserve a range starting at the consumer listen port for the distributed
+worker ranks. Use a trusted network and the same PID namespace for local
+readers, which access the owner's memfd through `/proc`. Remote readers use
+batched one-sided reads directly from the immutable owner table.
+Stop consumers before stopping owners. A failed transfer terminates the worker
+before a stale buffer can be copied to the NPU.
+
+### Tune outstanding reads
+
+Submitting 128 rows in a batch can still serialize on the wire. Some HCOM
+versions default to a single outstanding RDMA read per queue pair. For RoCE
+ports supporting at least 16 outstanding reads on both ends, try prefixing
+**both** owner and serving commands with
+`bash csrc/engram_host_rdma/launch.sh`. This sets the existing HCOM setting
+`HCOM_MAX_RD_ATOMIC=16` for the launched process tree unless already set.
+For example:
+
+```bash
+bash csrc/engram_host_rdma/launch.sh python -m vllm_ascend.shared_engram_host_rdma --help
+bash csrc/engram_host_rdma/launch.sh vllm serve --help
+```
+
+Check `max_qp_rd_atom` and `max_qp_init_rd_atom` on both NICs before selecting
+a depth. Keep it within the lower limit and check that the installed HCOM
+uses this setting. Compare depths with the same model, batch sizes and
+concurrency. Recreate both processes for each run so new queue pairs use the
+selected depth. Omit the prefix and unset the variable to use HCOM defaults.
 
 ## Placement and lifecycle
 

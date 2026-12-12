@@ -54,6 +54,9 @@ class EngramOffloadPool:
         dim: int,
         dtype: torch.dtype,
         device: torch.device,
+        *,
+        standalone: bool = False,
+        capacity: int | None = None,
     ) -> None:
         # Import only in the NPU worker; native MemFabric owns process/device state.
         from memfabric_hybrid import offload
@@ -78,6 +81,8 @@ class EngramOffloadPool:
         if get_ascend_device_type() in (AscendDeviceType.A2, AscendDeviceType.A5):
             native.executor = offload.Executor.AICPU
         self.pool = offload.Offload()
+        self.standalone = standalone
+        self.capacity = _MAX_GATHER_ROWS if capacity is None else capacity
         self.storage = None
         self.buffers = []
         self.mapped_bases = []
@@ -93,6 +98,8 @@ class EngramOffloadPool:
             native.reserve_size = self.slot_bytes
             native.alloc_size = self.slot_bytes if self.owner_index is not None else 0
             self._check(self.pool.initialize(native), "initialize")
+            if self.standalone:
+                self._check(self.pool.synchronize("weights", ""), "weights barrier")
             if self.owner_index is not None:
                 address = self.pool.malloc(self.slot_bytes, 0)
                 if not address:
@@ -119,9 +126,9 @@ class EngramOffloadPool:
             else:
                 self.stream = torch.npu.Stream(device=device)
                 for _ in rows:
-                    ids = torch.empty(_MAX_GATHER_ROWS, dtype=torch.int64, device=device)
+                    ids = torch.empty(self.capacity, dtype=torch.int64, device=device)
                     count = torch.zeros(1, dtype=torch.int32, device=device)
-                    staging = torch.empty((_MAX_GATHER_ROWS, self.row_bytes), dtype=torch.uint8, device=device)
+                    staging = torch.empty((self.capacity, self.row_bytes), dtype=torch.uint8, device=device)
                     self._check(self.pool.register_memory(staging.data_ptr(), staging.numel()), "register_memory")
                     self.buffers.append((ids, count, staging))
         except BaseException:
@@ -162,6 +169,8 @@ class EngramOffloadPool:
         return weight, scale
 
     def finish_load(self, slot: int, error: str | None) -> None:
+        if self.standalone:
+            return
         self._check(self.pool.synchronize(f"table/{slot}", error or ""), "table load synchronization")
 
     def _lookup_mapped(
@@ -207,8 +216,8 @@ class EngramOffloadPool:
         self.stream.wait_stream(caller)
         try:
             with torch.npu.stream(self.stream):
-                for offset in range(0, indices.shape[0] * local_heads, _MAX_GATHER_ROWS):
-                    size = min(_MAX_GATHER_ROWS, indices.shape[0] * local_heads - offset)
+                for offset in range(0, indices.shape[0] * local_heads, self.capacity):
+                    size = min(self.capacity, indices.shape[0] * local_heads - offset)
                     encode_engram_offload(
                         indices,
                         self.owners,

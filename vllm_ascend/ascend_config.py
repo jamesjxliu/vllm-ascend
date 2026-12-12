@@ -537,6 +537,9 @@ class SharedEngramConfig:
     listen_port: int | None = None
     local_comm_res: str | None = None
     timeout_seconds: int | None = None
+    transport: Literal["hixl", "memfabric"] = "hixl"
+    store_url: str | None = None
+    world_size: int | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -551,6 +554,8 @@ class SharedEngramConfig:
                 if not isinstance(endpoint, str):
                     raise ValueError("legacy shared Engram endpoint must be a single host:port string")
                 options["endpoints"] = [endpoint]
+            if options.get("backend") == "a3" and options.get("transport", "hixl") != "hixl":
+                raise ValueError("A3 shared Engram uses the MemFabric GVA pool, not a standalone transport")
             if options.get("backend") == "a3":
                 # Serialized dataclasses include the other backend's default fields.
                 defaults = {"capacity": 65536, "library_path": None, "listen_port": None, "local_comm_res": None}
@@ -579,6 +584,24 @@ class SharedEngramConfig:
             raise ValueError("listen_port and local_comm_res are mutually exclusive")
         if self.timeout_seconds is not None and self.timeout_seconds <= 0:
             raise ValueError("shared Engram timeout_seconds must be positive")
+        if self.transport == "memfabric":
+            if self.backend not in ("a2", "a5"):
+                raise ValueError("standalone_pool memfabric transport requires backend a2 or a5")
+            if self.backend == "a2" and self.store_url is None and self.world_size is None:
+                if self.local_comm_res:
+                    raise ValueError("Host RDMA does not use device communication resources")
+                return self
+            if not self.store_url:
+                raise ValueError("standalone_pool memfabric transport requires store_url")
+            endpoint = urlparse(self.store_url)
+            if endpoint.scheme != "tcp" or not endpoint.hostname or not endpoint.port:
+                raise ValueError("standalone_pool store_url must be tcp://host:port, with port in [1, 65535]")
+            if not self.world_size or self.world_size <= 0:
+                raise ValueError("standalone_pool memfabric transport requires a positive world_size")
+            if self.world_size < len(self.endpoints):
+                raise ValueError("standalone_pool world_size must cover every owner endpoint")
+        elif self.store_url is not None or self.world_size is not None:
+            raise ValueError("store_url and world_size apply only to standalone_pool memfabric transport")
         return self
 
 
@@ -948,13 +971,40 @@ class AscendConfig:
 
         vc = vllm_config
         validate_expert_offload_config(self.expert_offload_config, vc, self)
+        engram_config = getattr(vc, "engram_config", None)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
-        if isinstance(shared_config, SharedEngramConfig) and shared_config.backend in ("a2", "a5"):
+        if (
+            isinstance(shared_config, SharedEngramConfig)
+            and shared_config.backend in ("a2", "a5")
+            and (
+                shared_config.transport == "hixl"
+                or (shared_config.backend == "a2" and shared_config.store_url is None)
+            )
+        ):
             if getattr(vc, "shutdown_timeout", 0) <= 0:
                 raise ValueError("shared_engram requires --shutdown-timeout > 0 to retire reader leases")
             os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "120")
-        engram_config = getattr(vc, "engram_config", None)
+        if isinstance(shared_config, SharedEngramConfig) and shared_config.transport == "memfabric":
+            if engram_config is None or not engram_config.cpu_offload:
+                raise ValueError("standalone_pool memfabric transport requires Engram cpu_offload")
+            if vc.model_config.enable_sleep_mode:
+                raise ValueError("standalone_pool memfabric transport does not support sleep mode")
+            if vc.load_config.load_format != "dummy" and (
+                vc.load_config.load_format not in ("auto", "safetensors")
+                or vc.load_config.safetensors_load_strategy not in (None, "lazy")
+            ):
+                raise ValueError("standalone_pool memfabric transport requires lazy safetensors loading")
+            if vc.parallel_config.pipeline_parallel_size != 1:
+                raise ValueError("standalone_pool memfabric transport requires pipeline_parallel_size=1")
+            workers = (
+                vc.parallel_config.tensor_parallel_size
+                * vc.parallel_config.pipeline_parallel_size
+                * vc.parallel_config.prefill_context_parallel_size
+                * vc.parallel_config.data_parallel_size
+            )
+            if shared_config.world_size is not None and workers > shared_config.world_size:
+                raise ValueError("standalone_pool engine worker count exceeds the pool world size")
         if isinstance(shared_config, SharedEngramConfig) and shared_config.backend == "a3":
             if not engram_config or not engram_config.cpu_offload:
                 raise ValueError("shared_engram requires Engram cpu_offload")

@@ -140,6 +140,11 @@ Choose at most one pool, with `cpu_offload=true`:
   available. Optional `timeout_seconds` controls the owner control-socket
   connection and RPC timeout. When omitted, existing A2/A5 (120 seconds) and
   A3 (30 seconds) defaults are preserved. It is not a pool readiness deadline.
+  On A2, `transport: "hixl"` is the default. To use
+  [MemFabric Host RDMA](../feature_guide/shared_engram_rdma.md#memfabric-host-rdma-on-a2),
+  set `transport: "memfabric"` and omit both `store_url` and `world_size`.
+  Supplying both fields selects a static MemFabric pool with a fixed membership
+  on A2/A5. Include owners and consumers in `world_size`.
 
 ```bash
 # Local Host UVA, without a shared pool:
