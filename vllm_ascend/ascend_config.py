@@ -537,6 +537,7 @@ class SharedEngramConfig:
     listen_port: int | None = None
     local_comm_res: str | None = None
     timeout_seconds: int | None = None
+    transport: Literal["hixl", "memfabric_device_roce"] = "hixl"
 
     @model_validator(mode="before")
     @classmethod
@@ -577,6 +578,8 @@ class SharedEngramConfig:
             raise ValueError("shared Engram listen_port must be in [1, 65535]")
         if self.listen_port is not None and self.local_comm_res:
             raise ValueError("listen_port and local_comm_res are mutually exclusive")
+        if self.transport == "memfabric_device_roce" and (self.backend != "a2" or self.local_comm_res):
+            raise ValueError("MemFabric Device RoCE requires A2 without local_comm_res")
         if self.timeout_seconds is not None and self.timeout_seconds <= 0:
             raise ValueError("shared Engram timeout_seconds must be positive")
         return self

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Immutable Engram owner and bounded HIXL row reader.
+"""Immutable Engram owner and bounded RDMA row reader.
 
 Control messages carry IDs; registered staging buffers carry packed rows.
 This protocol is for a trusted serving network, not an exposed storage API.
@@ -244,7 +244,9 @@ class RemoteReader:
         metadata=None,
         transport=None,
         timeout_seconds=None,
+        device_roce=False,
     ):
+        self.device_roce = device_roce
         if not 0 < capacity <= MAX_ROWS:
             raise ValueError("invalid remote Engram row capacity")
         self.closed = False
@@ -261,13 +263,23 @@ class RemoteReader:
         self.wire = socket.create_connection((host, int(port)), timeout)
         _configure_socket(self.wire, timeout)
         try:
+            physical = _physical_device_id(torch.npu.current_device())
+            extra = {}
+            if device_roce:
+                from .device_roce import DeviceRoceEngine, descriptor
+
+                if any(spec["rows"] > 2**31 for spec in metadata["tables"].values()):
+                    raise ValueError("Device RoCE requires signed 32-bit row IDs")
+                extra["roce"] = descriptor(physical, listen_port)
+                extra["fixed_batches"] = True
             _send(
                 self.wire,
                 dict(
                     op="attach",
                     metadata=metadata,
                     capacity=capacity,
-                    physical_device=_physical_device_id(torch.npu.current_device()),
+                    physical_device=physical,
+                    **extra,
                 ),
             )
             ready = _receive(self.wire)
@@ -282,14 +294,17 @@ class RemoteReader:
             self.generation = ready["generation"]
             self.remote_address = ready["address"]
             self.peer = ready["engine"].encode()
-            if transport is None:
+            if device_roce != ("roce" in ready):
+                raise ValueError("remote Engram transport mismatch")
+            if transport is None or device_roce:
                 row_bytes = max(t["row_bytes"] for t in metadata["tables"].values())
                 self.buffer = torch.empty((capacity * row_bytes,), dtype=torch.uint8, device="npu")
                 # Every TP/DP worker needs a unique HIXL engine identity, even on one Pod IP.
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
                     reservation.bind((self.wire.getsockname()[0], 0))
                     address, port = reservation.getsockname()
-                self.engine = HixlEngine(
+                engine_type = DeviceRoceEngine if device_roce else HixlEngine
+                self.engine = engine_type(
                     f"{address}:{port}",
                     torch.npu.current_device(),
                     library_path,
@@ -301,7 +316,13 @@ class RemoteReader:
                 self.engine, self.buffer, self.registration = transport.engine, transport.buffer, transport.registration
 
             assert self.engine is not None
-            self.engine.check(self.engine.lib.engram_hixl_connect(self.engine.handle, self.peer))
+            if device_roce:
+                self.fixed_layers = ready.get("fixed_layers")
+                self.engine.connect(self.registration, self.buffer, ready["roce"], timeout, host=False)
+                if _receive(self.wire) != {"prepared": ready["roce"]["name"]}:
+                    raise RuntimeError("owner did not prepare Device RoCE")
+            else:
+                self.engine.check(self.engine.lib.engram_hixl_connect(self.engine.handle, self.peer))
         except BaseException:
             # Keep registered local memory alive if initialization did not complete.
             if self.engine is not None:
@@ -343,13 +364,33 @@ class RemoteReader:
             raise EngramCapacityError("Engram batch exceeds configured remote capacity")
         if self._last_use is not None:
             self._last_use.synchronize()
-        _send(self.wire, dict(request, generation=self.generation))
-        self.wire.sendall(ids.astype("<i8", copy=False).tobytes())
-        ready = _receive(self.wire)
-        if ready != {"ready": len(ids), "generation": self.generation}:
-            raise RuntimeError(f"remote Engram lookup failed: {ready}")
+        device_roce = getattr(self, "device_roce", False)
+        payload = ids.astype("<i4" if device_roce else "<i8", copy=False).tobytes()
+        fixed = getattr(self, "fixed_layers", None)
+        lookups = request.get("lookups", ())
+        if (
+            fixed
+            and len(ids)
+            and [entry["layer"] for entry in lookups] == fixed
+            and all(entry["count"] * len(fixed) == len(ids) for entry in lookups)
+        ):
+            # This socket is bound to one validated owner generation and layout.
+            self.wire.sendall(struct.pack("!I", len(ids) // len(fixed)) + payload)
+            if _receive_exact(self.wire, 1) != b"\x01":
+                raise RuntimeError("owner failed to prepare fixed Engram batch")
+        else:
+            if fixed:
+                self.wire.sendall(struct.pack("!I", 0))
+            _send(self.wire, dict(request, generation=self.generation))
+            self.wire.sendall(payload)
+            ready = _receive(self.wire)
+            if ready != {"ready": len(ids), "generation": self.generation}:
+                raise RuntimeError(f"remote Engram lookup failed: {ready}")
         if len(ids):
             assert self.engine is not None and self.buffer is not None
+            if device_roce:
+                self.engine.read(self.remote_address, byte_count, torch.npu.current_stream().npu_stream)
+                return
             self.engine.check(
                 self.engine.lib.engram_hixl_read(
                     self.engine.handle,
@@ -430,6 +471,8 @@ class RemoteReader:
                 raise
 
     def _retire_lease(self):
+        if getattr(self, "fixed_layers", None):
+            self.wire.sendall(struct.pack("!I", 0))
         _send(self.wire, dict(op="close", generation=self.generation))
         if _receive(self.wire) != {"closed": True}:
             raise RuntimeError("owner did not retire remote Engram lease")
@@ -439,7 +482,7 @@ class RemoteReader:
 
 
 class ShardedRemoteReader:
-    """Route selected rows to immutable HIXL owners and restore their order."""
+    """Route selected rows to immutable RDMA owners and restore their order."""
 
     copy_hashes = staticmethod(RemoteReader.copy_hashes)
 
@@ -453,6 +496,7 @@ class ShardedRemoteReader:
         listen_port=None,
         local_comm_res=None,
         timeout_seconds=None,
+        device_roce=False,
     ):
         if len(endpoints) < 2:
             raise ValueError("sharded Engram requires at least two owners")
@@ -472,6 +516,7 @@ class ShardedRemoteReader:
                     local_comm_res=local_comm_res,
                     transport=self.readers[0] if self.readers else None,
                     timeout_seconds=timeout_seconds,
+                    **({"device_roce": True} if device_roce else {}),
                 )
                 self.readers.append(reader)
                 if reader.shard != {"index": index, "count": len(endpoints)}:
@@ -499,14 +544,27 @@ class ShardedRemoteReader:
             self.readers[0]._lookup_ids(table, ids, hashes)
             for table, ids, hashes in zip(tables, indices, cpu_hashes, strict=True)
         ]
-        for output in outputs:
-            output.zero_()
-        for reader in self.readers:
-            selected = []
-            for layer, spec, ids in entries:
-                first, last = shard_range(spec["rows"], reader.shard["index"], reader.shard["count"])
-                positions = np.flatnonzero((ids >= first) & (ids < last))
-                selected.append((layer, spec, positions, ids[positions] - first))
+        # A TP head range often lies wholly in one shard. In that case each
+        # row already has its final position, including zeroed masked rows.
+        direct = None
+        targets = self.readers
+        if getattr(self.readers[0], "device_roce", False):
+            for reader in self.readers:
+                direct = _direct_rows(entries, reader.shard)
+                if direct is not None:
+                    targets = [reader]
+                    break
+        if direct is None:
+            for output in outputs:
+                output.zero_()
+        for reader in targets:
+            selected = direct
+            if selected is None:
+                selected = []
+                for layer, spec, ids in entries:
+                    first, last = shard_range(spec["rows"], reader.shard["index"], reader.shard["count"])
+                    positions = np.flatnonzero((ids >= first) & (ids < last))
+                    selected.append((layer, spec, positions, ids[positions] - first))
             count = sum(len(ids) for _, _, _, ids in selected)
             if not count:
                 continue
@@ -528,7 +586,9 @@ class ShardedRemoteReader:
                     for (_, spec, positions, ids), output in zip(selected, outputs, strict=True):
                         size = len(ids) * spec["row_bytes"]
                         if size:
-                            values = torch.empty((len(ids), output.shape[-1]), dtype=output.dtype, device=output.device)
+                            values = output.view(-1, output.shape[-1])
+                            if positions is not None:
+                                values = values.new_empty((len(ids), output.shape[-1]))
                             assert reader.buffer is not None
                             dequantize_packed_engram(
                                 reader.buffer[offset : offset + size],
@@ -538,13 +598,14 @@ class ShardedRemoteReader:
                                 spec["scale_dtype"],
                                 spec.get("code_dtype", "I8"),
                             )
-                            positions_npu = torch.as_tensor(positions, dtype=torch.int64, device=output.device)
-                            output.view(-1, output.shape[-1]).index_copy_(0, positions_npu, values)
+                            if positions is not None:
+                                positions_npu = torch.as_tensor(positions, dtype=torch.int64, device=output.device)
+                                output.view(-1, output.shape[-1]).index_copy_(0, positions_npu, values)
                         offset += size
-                    # All owners write the same receive buffer; only the wrapper
-                    # tracks completion of the latest overwrite.
-                    self._last_use = torch.npu.Event()
-                    self._last_use.record(torch.npu.current_stream())
+                    # HIXL shares the buffer. Device RoCE leases one per peer.
+                    fence = reader if getattr(reader, "device_roce", False) else self
+                    fence._last_use = torch.npu.Event()
+                    fence._last_use.record(torch.npu.current_stream())
                 except BaseException:
                     for active_reader in self.readers:
                         _hold_reader(active_reader)
@@ -585,7 +646,13 @@ class ShardedRemoteReader:
             if self._last_use is not None:
                 self._last_use.synchronize()
             assert self.readers[0].engine is not None
-            self.readers[0].engine.close()
+            if getattr(self.readers[0], "device_roce", False):
+                for reader in self.readers:
+                    if reader._last_use is not None:
+                        reader._last_use.synchronize()
+                    reader.engine.close()
+            else:
+                self.readers[0].engine.close()
         except BaseException:
             for reader in self.readers:
                 _hold_reader(reader)
@@ -599,6 +666,17 @@ class ShardedRemoteReader:
                 error = error or exc
         if error is not None:
             raise error
+
+
+def _direct_rows(entries, shard):
+    selected = []
+    for layer, spec, ids in entries:
+        first, last = shard_range(spec["rows"], shard["index"], shard["count"])
+        if np.any((ids != -1) & ((ids < first) | (ids >= last))):
+            return None
+        local = np.where(ids == -1, -1, ids - first) if first else ids
+        selected.append((layer, spec, None, local))
+    return selected
 
 
 def _lookup_plan(request, tables, capacity):
@@ -646,8 +724,9 @@ def _pack_lookup_rows(engine, stage, tables, plan, ids):
     for layer, count, start, offset in plan:
         table = tables[layer]
         selected = ids[start : start + count]
+        pack = engine.pack_rows if ids.dtype == np.dtype("<i4") else engine.lib.engram_pack_rows
         engine.check(
-            engine.lib.engram_pack_rows(
+            pack(
                 stage.data_ptr() + offset,
                 table.data_ptr(),
                 table.shape[1],
@@ -682,7 +761,9 @@ class SharedOwner(socketserver.ThreadingTCPServer):
         table_loader=None,
         shard_index=0,
         shard_count=1,
+        device_roce=False,
     ):
+        self.device_roce = device_roce
         self.metadata = checkpoint_metadata(model) if metadata is None else metadata
         self.shard = {"index": shard_index, "count": shard_count}
         for spec in self.metadata["tables"].values():
@@ -695,7 +776,11 @@ class SharedOwner(socketserver.ThreadingTCPServer):
         self.listen_port = listen_port
         self.local_comm_res = local_comm_res
         self.fabric = fabric
-        self.engine = HixlEngine(
+        if device_roce:
+            from .device_roce import DeviceRoceEngine
+
+        engine_type = DeviceRoceEngine if device_roce else HixlEngine
+        self.engine = engine_type(
             engine_endpoint, device, library_path, listen_port=listen_port, local_comm_res=local_comm_res
         )
         self.alternate_engine = None
@@ -759,7 +844,8 @@ class SharedOwner(socketserver.ThreadingTCPServer):
                     raise RuntimeError("Colocated Engram requires another visible owner NPU for RoCE")
                 host, port = self.engine_endpoint.rsplit(":", 1)
                 self.alternate_endpoint = f"{host}:{int(port) + 1}"
-                self.alternate_engine = HixlEngine(
+                engine_type = type(self.engine) if getattr(self, "device_roce", False) else HixlEngine
+                self.alternate_engine = engine_type(
                     self.alternate_endpoint,
                     devices[0],
                     self.library_path,
@@ -815,7 +901,21 @@ class _OwnerConnection(socketserver.BaseRequestHandler):
             if type(physical_device) is not int or physical_device < 0:
                 raise ValueError("remote Engram attach requires a physical device ID")
             engine, endpoint = owner.engine_for_reader(self.client_address[0], physical_device)
+            device_roce = getattr(owner, "device_roce", False)
+            if device_roce != ("roce" in attach):
+                raise ValueError("remote Engram transport mismatch")
             torch.npu.set_device(engine.device)
+            extra = {}
+            if device_roce:
+                from .device_roce import descriptor, rank_table
+
+                if attach["roce"]["device_id"] != physical_device:
+                    raise ValueError("inconsistent reader device")
+                local = descriptor(_physical_device_id(engine.device), engine.listen_port)
+                table, rank = rank_table(wire.getsockname()[0], local, self.client_address[0], attach["roce"])
+                extra["roce"] = dict(table=table, owner_rank=rank, name=f"mf_{session}")
+                if attach.get("fixed_batches") and all(t.is_contiguous() for t in owner.tables.values()):
+                    extra["fixed_layers"] = list(owner.tables)
             row_bytes = max(t["row_bytes"] for t in owner.metadata["tables"].values())
             stage = torch.empty(capacity * row_bytes, dtype=torch.uint8, pin_memory=True)
             registration = engine.register(stage)
@@ -832,9 +932,15 @@ class _OwnerConnection(socketserver.BaseRequestHandler):
                     engine=endpoint,
                     batch_lookup=True,
                     shard=owner.shard,
+                    **extra,
                 ),
             )
+            if device_roce:
+                engine.connect(registration, stage, extra["roce"], 120, host=True)
+                _send(wire, {"prepared": extra["roce"]["name"]})
             while True:
+                if extra.get("fixed_layers"):
+                    engine.serve_rows(wire, registration, owner.tables.values(), capacity)
                 request = _receive(wire)
                 if request.get("generation") != owner.generation:
                     raise ValueError("stale Engram generation")
@@ -844,7 +950,8 @@ class _OwnerConnection(socketserver.BaseRequestHandler):
                     _send(wire, {"closed": True})
                     break
                 plan, count = _lookup_plan(request, owner.tables, capacity)
-                ids = np.frombuffer(_receive_exact(wire, count * 8), dtype="<i8")
+                dtype = np.dtype("<i4" if device_roce else "<i8")
+                ids = np.frombuffer(_receive_exact(wire, count * dtype.itemsize), dtype=dtype)
                 _pack_lookup_rows(engine, stage, owner.tables, plan, ids)
                 _send(wire, dict(ready=count, generation=owner.generation))
         except Exception as error:

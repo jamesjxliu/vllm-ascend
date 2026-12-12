@@ -140,6 +140,9 @@ Choose at most one pool, with `cpu_offload=true`:
   available. Optional `timeout_seconds` controls the owner control-socket
   connection and RPC timeout. When omitted, existing A2/A5 (120 seconds) and
   A3 (30 seconds) defaults are preserved. It is not a pool readiness deadline.
+  A2 defaults to HIXL. Set `transport` to `memfabric_device_roce` on both
+  sides to use [MemFabric Device RoCE](../feature_guide/shared_engram_rdma.md#memfabric-device-roce-on-a2).
+  This option requires a matching native library and does not accept `local_comm_res`.
 
 ```bash
 # Local Host UVA, without a shared pool:

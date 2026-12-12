@@ -23,7 +23,12 @@ def main():
     options.add_argument("--listen-port", type=int, choices=range(1, 65536), metavar="PORT")
     options.add_argument("--local-comm-res", help="Device communication resources JSON path")
     parser.add_argument("--fabric", choices=("roce", "ub"), default="roce")
+    parser.add_argument("--transport", choices=("hixl", "memfabric_device_roce"), default="hixl")
     args = parser.parse_args()
+    if args.transport == "memfabric_device_roce" and (
+        args.backend != "a2" or args.fabric != "roce" or args.local_comm_res
+    ):
+        parser.error("MemFabric Device RoCE requires A2, --fabric roce and no --local-comm-res")
     if args.ready_file and not Path(args.ready_file).parent.is_dir():
         raise FileNotFoundError(f"ready-file parent directory does not exist: {Path(args.ready_file).parent}")
 
@@ -47,6 +52,8 @@ def main():
 
         checkpoint = PLECheckpoint(args.model)
         owner_options = {"metadata": checkpoint.metadata(), "table_loader": checkpoint.load_rdma}
+    if args.transport == "memfabric_device_roce":
+        owner_options["device_roce"] = True
     owner = SharedOwner(
         args.model,
         args.endpoint,

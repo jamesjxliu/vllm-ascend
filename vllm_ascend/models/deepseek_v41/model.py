@@ -1579,6 +1579,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 local_comm_res=remote_engram.local_comm_res,
                 timeout_seconds=remote_engram.timeout_seconds,
             )
+            if getattr(remote_engram, "transport", "hixl") == "memfabric_device_roce":
+                reader_kwargs["device_roce"] = True
             if len(remote_engram.endpoints) > 1:
                 remote_reader = ShardedRemoteReader(self.engram_weight_root, remote_engram.endpoints, **reader_kwargs)
             else:

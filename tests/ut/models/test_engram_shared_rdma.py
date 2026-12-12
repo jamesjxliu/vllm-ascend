@@ -690,6 +690,97 @@ def test_three_owner_routing_restores_order_and_masks_invalid_ids(rdma, monkeypa
     assert all(getattr(reader, "_last_use", None) is None for reader in readers)
 
 
+def test_device_roce_rank_table(rdma):
+    roce = importlib.import_module(f"{rdma.__package__}.device_roce")
+    owner = dict(device_id=1, device_ip="10.20.0.2", device_port=12345)
+    reader = dict(device_id=0, device_ip="10.20.0.1", device_port=None)
+    table, rank = roce.rank_table("192.0.2.2", owner, "192.0.2.2", reader)
+    assert rank == 1 and table["server_count"] == "1"
+    devices = table["server_list"][0]["device"]
+    assert devices[1]["device_port"] == "12345" and "device_port" not in devices[0]
+    with pytest.raises(ValueError, match="distinct NICs"):
+        roce.rank_table("192.0.2.2", owner, "192.0.2.2", owner)
+    table, rank = roce.rank_table("192.0.2.1", owner, "192.0.2.2", reader)
+    assert rank == 0 and table["server_count"] == "2"
+    assert table["server_list"][1]["device"][0]["rank_id"] == "1"
+
+
+def test_device_roce_fixed_batch_and_control_fallback(rdma, monkeypatch):
+    reader = object.__new__(rdma.RemoteReader)
+    reader.device_roce = True
+    reader.fixed_layers = ["1", "14"]
+    reader.capacity = 4
+    reader.buffer = object()
+    reader.remote_address = 1024
+    reader.generation = "lease"
+    calls = []
+    reader._last_use = SimpleNamespace(synchronize=lambda: calls.append("fence"))
+    reader.engine = SimpleNamespace(read=lambda *args: calls.append(args))
+    monkeypatch.setattr(
+        torch, "npu", SimpleNamespace(current_stream=lambda: SimpleNamespace(npu_stream=7)), raising=False
+    )
+    client, server = socket.socketpair()
+    with client, server:
+        client.settimeout(2)
+        server.settimeout(2)
+        reader.wire = client
+        ids = np.array([1, -1, 4, 3], dtype=np.int64)
+        request = dict(op="lookup_batch", lookups=[dict(layer=layer, count=2) for layer in reader.fixed_layers])
+        server.sendall(b"\x01")
+        reader._transfer_rows(request, ids, 1056)
+        assert rdma._receive_exact(server, 20) == struct.pack("!I", 2) + ids.astype("<i4").tobytes()
+        rdma._send(server, dict(ready=2, generation="lease"))
+        reader._transfer_rows(dict(op="lookup", layer="14", count=2), ids[:2], 528)
+        assert rdma._receive_exact(server, 4) == bytes(4)
+        assert rdma._receive(server) == dict(op="lookup", layer="14", count=2, generation="lease")
+        assert rdma._receive_exact(server, 8) == ids[:2].astype("<i4").tobytes()
+        assert calls == ["fence", (1024, 1056, 7), "fence", (1024, 528, 7)]
+
+
+def test_device_roce_direct_shard_with_mask(rdma):
+    entries = [("1", {"rows": 11}, np.array([5, 10, -1, 5])), ("14", {"rows": 12}, np.array([6, 7]))]
+    shard = {"index": 1, "count": 2}
+    selected = rdma._direct_rows(entries, shard)
+    assert selected[0][2] is None
+    np.testing.assert_array_equal(selected[0][3], [0, 5, -1, 0])
+    np.testing.assert_array_equal(selected[1][3], [0, 1])
+    entries[1][2][0] = 5
+    assert rdma._direct_rows(entries, shard) is None
+
+
+def test_device_roce_transport_config():
+    from vllm_ascend.ascend_config import SharedEngramConfig
+
+    options = dict(endpoints=["owner:12345"])
+    assert SharedEngramConfig(backend="a2", **options).transport == "hixl"
+    options["transport"] = "memfabric_device_roce"
+    assert SharedEngramConfig(backend="a2", **options).transport == "memfabric_device_roce"
+    for backend in ("a3", "a5"):
+        with pytest.raises(ValueError):
+            SharedEngramConfig(backend=backend, **options)
+    with pytest.raises(ValueError):
+        SharedEngramConfig(backend="a2", local_comm_res="device.json", **options)
+
+
+def test_device_roce_native_pack(rdma):
+    if not os.getenv("ENGRAM_TEST_DEVICE_ROCE"):
+        pytest.skip("set ENGRAM_TEST_DEVICE_ROCE to the MemFabric Device RoCE library")
+    roce = importlib.import_module(f"{rdma.__package__}.device_roce")
+    engine = roce.DeviceRoceEngine("localhost:12345", 0, os.environ["ENGRAM_TEST_DEVICE_ROCE"])
+    table = torch.arange(4 * 264, dtype=torch.uint8).view(4, 264)
+    stage = torch.empty_like(table)
+    ids = np.array([2, 3, -1, 2], dtype="<i4")
+    args = (stage.data_ptr(), table.data_ptr(), 264, ids.ctypes.data, len(ids), len(table))
+    engine.check(engine.pack_rows(*args))
+    expected = table[[2, 3, 0, 2]]
+    expected[2].zero_()
+    assert torch.equal(stage, expected)
+    ids[:] = [0, 1, 2, 4]
+    with pytest.raises(RuntimeError, match="invalid row index"):
+        engine.check(engine.pack_rows(*args))
+    assert torch.equal(stage, expected)
+
+
 def test_shard_ranges_cover_uneven_table(rdma):
     assert [rdma.shard_range(10, i, 3) for i in range(3)] == [(0, 3), (3, 6), (6, 10)]
     with pytest.raises(ValueError):
