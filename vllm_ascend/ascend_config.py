@@ -537,6 +537,12 @@ class SharedEngramConfig:
     listen_port: int | None = None
     local_comm_res: str | None = None
     timeout_seconds: int | None = None
+    transport: Literal["default", "memfabric"] = "default"
+
+    @property
+    def uses_remote_reader(self) -> bool:
+        """Only the default A3 owner exposes BM views directly to the embedding."""
+        return self.backend != "a3" or self.transport == "memfabric"
 
     @model_validator(mode="before")
     @classmethod
@@ -551,7 +557,7 @@ class SharedEngramConfig:
                 if not isinstance(endpoint, str):
                     raise ValueError("legacy shared Engram endpoint must be a single host:port string")
                 options["endpoints"] = [endpoint]
-            if options.get("backend") == "a3":
+            if options.get("backend") == "a3" and options.get("transport", "default") == "default":
                 # Serialized dataclasses include the other backend's default fields.
                 defaults = {"capacity": 65536, "library_path": None, "listen_port": None, "local_comm_res": None}
                 if any(name in options and options[name] != default for name, default in defaults.items()):
@@ -577,6 +583,8 @@ class SharedEngramConfig:
             raise ValueError("shared Engram listen_port must be in [1, 65535]")
         if self.listen_port is not None and self.local_comm_res:
             raise ValueError("listen_port and local_comm_res are mutually exclusive")
+        if self.transport == "memfabric" and (self.library_path is not None or self.local_comm_res is not None):
+            raise ValueError("MemFabric does not use library_path or local_comm_res")
         if self.timeout_seconds is not None and self.timeout_seconds <= 0:
             raise ValueError("shared Engram timeout_seconds must be positive")
         return self
@@ -950,12 +958,12 @@ class AscendConfig:
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
-        if isinstance(shared_config, SharedEngramConfig) and shared_config.backend in ("a2", "a5"):
+        if isinstance(shared_config, SharedEngramConfig) and shared_config.uses_remote_reader:
             if getattr(vc, "shutdown_timeout", 0) <= 0:
                 raise ValueError("shared_engram requires --shutdown-timeout > 0 to retire reader leases")
             os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "120")
         engram_config = getattr(vc, "engram_config", None)
-        if isinstance(shared_config, SharedEngramConfig) and shared_config.backend == "a3":
+        if isinstance(shared_config, SharedEngramConfig) and not shared_config.uses_remote_reader:
             if not engram_config or not engram_config.cpu_offload:
                 raise ValueError("shared_engram requires Engram cpu_offload")
             if vc.load_config.load_format == "dummy" or vc.model_config.enable_sleep_mode:

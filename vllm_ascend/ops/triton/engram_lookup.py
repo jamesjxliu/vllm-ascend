@@ -25,11 +25,26 @@ def _decode_e8m0(scale):
 
 @triton.jit
 def _dequantize_packed_engram_kernel(
-    packed, scale_ptr, output, ROW_BYTES: tl.constexpr, E8M0: tl.constexpr, MXFP8: tl.constexpr
+    packed,
+    scale_ptr,
+    output,
+    ROW_BYTES: tl.constexpr,
+    E8M0: tl.constexpr,
+    MXFP8: tl.constexpr,
+    SOFTWARE_E4M3: tl.constexpr,
 ):
     row = tl.program_id(0)
     columns = tl.arange(0, 256)
-    if MXFP8:
+    if SOFTWARE_E4M3:
+        # A2 has no native FP8 widening. Unpack E4M3FN as in the direct row lookup.
+        bits = tl.load(packed + row * ROW_BYTES + columns).to(tl.int32) & 0xFF
+        exponent = (bits >> 3) & 0xF
+        mantissa = bits & 7
+        normal = ((bits & 0x80) << 24) | ((exponent + 120) << 23) | (mantissa << 20)
+        subnormal = mantissa.to(tl.float32) * (2.0**-9) * tl.where((bits & 0x80) != 0, -1.0, 1.0)
+        codes = tl.where(exponent == 0, subnormal, normal.to(tl.float32, bitcast=True))
+        codes = tl.where((bits & 0x7F) == 0x7F, float("nan"), codes)
+    elif MXFP8:
         codes = tl.load((packed + row * ROW_BYTES + columns).to(tl.pointer_type(tl.float8e4nv))).to(tl.float32)
     else:
         codes = tl.load(packed + row * ROW_BYTES + columns).to(tl.int8).to(tl.float32)
@@ -49,6 +64,11 @@ def dequantize_packed_engram(packed, output, rows, row_bytes, scale_dtype, code_
         raise ValueError("packed Engram requires contiguous output rows")
     init_device_properties_triton()
     scales = packed if scale_dtype == "F8_E8M0" else packed.view(torch.float32)
+    software_e4m3 = False
+    if code_dtype == "F8_E4M3":
+        from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+
+        software_e4m3 = not get_current_hardware_profile().supports(HardwareCapability.ENGRAM_MXFP8)
     _dequantize_packed_engram_kernel[(rows,)](
         packed,
         scales,
@@ -56,6 +76,7 @@ def dequantize_packed_engram(packed, output, rows, row_bytes, scale_dtype, code_
         ROW_BYTES=row_bytes,
         E8M0=scale_dtype == "F8_E8M0",
         MXFP8=code_dtype == "F8_E4M3",
+        SOFTWARE_E4M3=software_e4m3,
         num_warps=4,
     )
 

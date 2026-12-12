@@ -502,6 +502,11 @@ def test_owner_ready_file_failure_stops_service(rdma, monkeypatch, tmp_path):
         monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.setattr(sys.modules["vllm_ascend"], "ops", sys.modules["vllm_ascend.ops"], raising=False)
     monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.models.deepseek_v41.engram.shared_pool",
+        SimpleNamespace(has_ple_checkpoint=lambda _: False),
+    )
+    monkeypatch.setitem(
         sys.modules, "vllm_ascend.models.deepseek_v41.engram.shared_rdma", SimpleNamespace(SharedOwner=Owner)
     )
     monkeypatch.setattr(torch, "npu", SimpleNamespace(set_device=lambda device: None), raising=False)

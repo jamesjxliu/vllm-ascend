@@ -1,8 +1,8 @@
-# Shared host Engram over HIXL
+# Shared host Engram over RDMA and HCCS
 
-This opt-in DeepSeek V4.1 backend keeps one immutable Engram table in an external owner process. Independent prefill and decode instances retrieve selected quantized rows over HIXL instead of loading a complete host table per instance. It supports INT8 codes with E8M0 or FP32 scales, and FP8 E4M3 codes with E8M0 scales.
+This opt-in DeepSeek V4.1 backend keeps one immutable Engram table in an external owner process. Independent prefill and decode instances retrieve selected quantized rows from the owner. It supports INT8 codes with E8M0 or FP32 scales, and FP8 E4M3 codes with E8M0 scales.
 
-## Data path
+## HIXL data path
 
 ```text
 Consumer NPU hashes, gathered across the existing Engram group
@@ -25,6 +25,90 @@ On 950DT/950PR, provide a device UB endpoint JSON with owner `--local-comm-res` 
 The two-layer hash copy happens before either layer enqueues its TP exchange. This removes the second ID copy's dependency on the first layer's queued exchange. Each HIXL read still waits for the previous use of its shared local buffer before reuse.
 
 When the owner advertises batch lookup and both layers' selected rows fit within `capacity`, one request packs both layers and one HIXL READ fetches them. Each layer is then dequantized into its own local BF16 result before the existing exchanges. This keeps the registered receive buffer unchanged, with bounded simultaneous per-layer results. Larger batches, older owners and the direct single-rank graph-buffer path retain per-layer lookup. No new collective or decoder graph requirement is introduced.
+
+## MemFabric independent owners
+
+Omit `transport` or use `"default"` for HIXL on A2/A5 and BM on A3.
+Set `"transport": "memfabric"` in `standalone_pool` to use the MemFabric
+reader on all three platforms. MemFabric selects Device RoCE on A2 and
+Offload over HCCS on A3. A5 routes to the independent row store, but the
+data path still requires hardware validation.
+
+For A3, use matching MemFabric builds on the owner and consumers in the same
+SuperPod. Select the local logical NPU before starting the owner. After the
+owner reports `POOL_READY`, start the consumers with node-local DP sharing
+and a positive `--shutdown-timeout`. Stop the consumers before the owner.
+
+```bash
+python -m memfabric_hybrid.row_store.engram \
+  --model "$MODEL" --device 0 --endpoint "$OWNER_IP:29500"
+```
+
+```bash
+--additional-config '{"engram_config":{"cpu_offload":true,"dp_shared_memory":true,"standalone_pool":{"transport":"memfabric","endpoints":["OWNER_0:29500"]}}}'
+```
+
+For deployments using a separate `--engram-config`, set
+`shared_engram.backend` to the hardware (`a2`, `a3`, or `a5`) and
+`shared_engram.transport` to `memfabric` in `--additional-config`.
+List endpoints in shard order under `shared_engram.endpoints`.
+Use only one shared pool configuration per instance.
+
+The A3 reader imports immutable host-memory segments over HCCS and keeps
+row IDs on the NPU. A single owner with 264-byte INT8/E8M0 rows can fuse
+gather and BF16 dequantization. Other supported formats and sharded tables
+reuse the packed-row decoder. No HIXL library path, RoCE IP, or device
+listen port is needed for A3 mapping. Graph replay requires the reader
+and its mappings to remain alive until the graph is retired.
+
+## MemFabric Device RoCE on A2
+
+This optional transport uses the same independent owners and checkpoint
+shards. The owner gathers requested rows from ordinary host DRAM into a
+per-reader pinned allocation. A two-rank HCCL communicator transfers the
+packed bytes directly to a registered consumer HBM buffer with
+`HcclBatchGet`. Only control messages and signed 32-bit row IDs use TCP.
+The NPU stream orders dequantization after the read. An event protects the
+buffer and its owner lease until the last use completes. Lookup runs before
+decode graph replay.
+
+Build the standard MemFabric NPU wheel and install it on
+owners and workers. The standalone owner needs PyTorch, torch_npu and
+safetensors. It runs independently of the inference framework.
+Source the CANN environment first. The SDK must provide the HCCL one-sided
+headers under `pkg_inc` and the matching `libhcomm.so`.
+
+```bash
+bash script/build_and_pack_run.sh --build_python ON
+python -m pip install output/memfabric_hybrid/wheel/*.whl
+export HCCL_INTRA_ROCE_ENABLE=1
+```
+
+On each node, set `HCCL_IF_IP` and `HCCL_SOCKET_IFNAME` to the local
+control address and interface. Ensure each process can read the physical
+NPU's IPv4 RoCE address from `/etc/hccn.conf` or `hccn_tool`. Keep at
+least two NPUs visible to an owner colocated with a reader on the same
+physical device. The owner uses another NIC for that reader to avoid
+connecting a NIC to itself. Use a trusted network.
+
+```bash
+python -m memfabric_hybrid.row_store.engram \
+  --model "$MODEL" --device 0 --endpoint "$HCCL_IF_IP:29500" \
+  --listen-port 26666 --shard-index "$SHARD_INDEX" --shard-count 2
+```
+
+Use shard indices 0 and 1 on the two owners. After both announce
+`POOL_READY`, supply the corresponding addresses in shard order.
+
+```bash
+--additional-config '{"engram_config":{"cpu_offload":true,"dp_shared_memory":true,"standalone_pool":{"transport":"memfabric","endpoints":["OWNER_0:29500","OWNER_1:29500"],"capacity":65536,"listen_port":26700}}}'
+```
+
+The row store uses the wheel's existing HYBM core and ACC Offload libraries.
+Omit the HIXL options `--library-path` and `library_path`. Budget
+`capacity * max(row_bytes)` bytes of HBM **per owner per reader**
+(16.5 MiB per owner for 65536 rows of 264 bytes). A transport mismatch
+fails at attach. There is no automatic fallback to HIXL.
 
 ## Build and start
 

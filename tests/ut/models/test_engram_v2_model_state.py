@@ -866,3 +866,31 @@ def test_v2_full_lookup_uses_capture_bucket_events_inside_forward_context(runtim
     assert result["engram_pending"] is binding["engram_pending"]
     assert result["engram_mask_ready_event"] is binding["engram_mask_ready_event"]
     assert model.prepare_engram.call_args.kwargs["ready_events"] is binding["engram_pending"]
+
+
+@pytest.mark.parametrize("tp", [1, 4])
+def test_mapped_owner_graph_producer_only_for_device_gathers(runtime, monkeypatch, tp):
+    model = make_model()
+    model.engram_offload_pool = None
+    model.use_sequence_parallel = False
+    model.engram_hash = SimpleNamespace(use_slot_cache=False)
+    group = SimpleNamespace(world_size=1)
+    monkeypatch.setattr(model_mod, "get_pp_group", lambda: group)
+    for layer in model.layers:
+        layer.engram.embed_tokens.dp_size = 1
+        layer.engram.embed_tokens.tp_size = tp
+    model._engram_remote_reader = SimpleNamespace(supports_graph_capture=False)
+    assert not model.can_capture_engram_producer()
+    model._engram_remote_reader.supports_graph_capture = True
+    assert model.can_capture_engram_producer()
+    for obj, key, value in (
+        (model, "_engram_overlap_enabled", False),
+        (model, "use_sequence_parallel", True),
+        (model.engram_hash, "use_slot_cache", True),
+        (group, "world_size", 2),
+        (model.layers[1].engram.embed_tokens, "dp_size", 2),
+    ):
+        old = getattr(obj, key)
+        setattr(obj, key, value)
+        assert not model.can_capture_engram_producer(), key
+        setattr(obj, key, old)

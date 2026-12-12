@@ -123,6 +123,7 @@ def test_unified_engram_input_reuses_existing_configs(monkeypatch, device, mode,
         parsed = kind(**vc.additional_config["shared_engram"])
         if mode == "standalone_pool":
             assert parsed.backend == device.name.lower()
+            assert parsed.transport == "default"
             assert parsed.endpoints == endpoints and parsed.timeout_seconds == 300
     resolved = deepcopy(vc.additional_config)
     normalize_engram_config(vc)
@@ -218,4 +219,29 @@ def test_unified_engram_rejects_multiple_pools(pools):
         additional["shared_engram"] = {"backend": "a3", "endpoint": "owner:29500"}
     vc = SimpleNamespace(additional_config=additional, engram_config=None)
     with pytest.raises(ValueError, match="only one shared pool"):
+        normalize_engram_config(vc)
+
+
+def test_standalone_owner_backend_and_transport_are_distinct():
+    with pytest.raises(ValueError, match="backend"):
+        SharedEngramConfig(backend="memfabric", endpoints=["owner:1"])
+    with pytest.raises(ValueError, match="transport"):
+        SharedEngramConfig(backend="a2", transport="unknown", endpoints=["owner:1"])
+
+
+@pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
+def test_memfabric_standalone_pool_detects_device(monkeypatch, device):
+    monkeypatch.setattr("vllm_ascend.ascend_config.get_ascend_device_type", lambda: device)
+    pool = {"transport": "memfabric", "endpoints": ["owner:1", "owner:2"], "timeout_seconds": 30, "capacity": 72000}
+    vc = SimpleNamespace(additional_config={"engram_config": {"standalone_pool": pool}}, engram_config=None)
+    normalize_engram_config(vc)
+    config = SharedEngramConfig(**vc.additional_config["shared_engram"])
+    assert asdict(config) == asdict(SharedEngramConfig(backend=device.name.lower(), **pool))
+    assert config.transport == "memfabric" and config.uses_remote_reader
+    for key in ("library_path", "local_comm_res"):
+        with pytest.raises(ValueError, match=key):
+            SharedEngramConfig(backend=config.backend, **pool, **{key: "unused"})
+    pool["backend"] = "a2" if device == AscendDeviceType.A3 else "a3"
+    vc.additional_config = {"engram_config": {"standalone_pool": pool}}
+    with pytest.raises(ValueError, match="must match"):
         normalize_engram_config(vc)

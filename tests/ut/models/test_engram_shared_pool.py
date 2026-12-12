@@ -1117,3 +1117,53 @@ def test_partial_lease_close_releases_remaining_owners(pool_module, monkeypatch)
         client.view("key", 0, 1, rows=1, width=1, dtype=torch.int8)
     client.close()
     assert client.closed
+
+
+def test_memfabric_reader_forwards_local_heads_and_preserves_layer_order(pool_module, monkeypatch):
+    import numpy as np
+
+    tables = [
+        types.SimpleNamespace(
+            _checkpoint_key=f"layers.{layer}.engram", num_embeddings=100, vocab_start_idx=0, vocab_end_idx=10
+        )
+        for layer in ("14", "1")
+    ]
+    calls = []
+
+    class Reader:
+        supports_graph_capture = True
+        metadata = {"tables": {k: {"rows": 100} for k in ("1", "14")}}
+        device = 0
+
+        def __init__(self, model, endpoints, **kwargs):
+            assert model == "model" and endpoints == ["owner:1", "owner:2"]
+            assert kwargs["capacity"] == 98304 and kwargs["timeout_seconds"] == 44
+
+        def lookup_layers(self, keys, ids):
+            calls.append((keys, ids))
+            return [torch.full((1, 1, 256), int(name)) for name in keys]
+
+        def lookup(self, key, ids, output):
+            calls.append((key, ids))
+
+    module = types.ModuleType("memfabric_hybrid.row_store.engram")
+    monkeypatch.setattr(module, "EngramReader", Reader, raising=False)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    config = SharedEngramConfig(
+        backend="a3", transport="memfabric", endpoints=["owner:1", "owner:2"], timeout_seconds=44
+    )
+    reader = pool_module.MemFabricReader("model", config, 98304)
+    assert reader.supports_graph_capture
+    hashes = torch.tensor([[[2], [1]], [[99], [9]]])
+    outputs = reader.lookup_layers(tables, hashes, hashes.numpy())
+    assert [out[0, 0, 0].item() for out in outputs] == [14, 1]
+    assert calls[0][0] == ["14", "1"]
+    np.testing.assert_array_equal(calls[0][1], [[[2], [1]], [[-1], [9]]])
+    reader.lookup(tables[0], None, None, cpu_ids=hashes[:, 0].numpy())
+    np.testing.assert_array_equal(calls[1][1], [[2], [-1]])
+    reader.lookup_layers(tables, hashes, hashes)
+    assert calls[2][1] is hashes
+    assert hashes[1, 0, 0].item() == 99
+    tables[0].num_embeddings = 1
+    with pytest.raises(ValueError, match="row count"):
+        reader.lookup_layers(tables, hashes, hashes)
