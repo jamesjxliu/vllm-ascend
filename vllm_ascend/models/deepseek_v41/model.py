@@ -162,6 +162,7 @@ from .engram_lifecycle import close_engram_on_init_failure
 from .indexer import DeepseekV41Indexer
 
 if TYPE_CHECKING:
+    from .engram.shared_pool import MemFabricReader
     from .engram.shared_rdma import RemoteReader, ShardedRemoteReader
 
 if TYPE_CHECKING or not vllm_version_is("0.34.0"):
@@ -1551,8 +1552,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         shared_config = get_ascend_config().shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
         shared_config = shared_config if isinstance(shared_config, SharedEngramConfig) else None
-        remote_engram = shared_config if shared_config is not None and shared_config.backend in ("a2", "a5") else None
-        remote_reader: RemoteReader | ShardedRemoteReader | None = None
+        remote_engram = shared_config if shared_config is not None and shared_config.uses_remote_reader else None
+        remote_reader: RemoteReader | ShardedRemoteReader | MemFabricReader | None = None
         if remote_engram is not None and self.has_engram:
             if self.engram_layout is None or not cpu_offload or not self.engram_dp_shared_memory:
                 raise ValueError("shared_engram requires Engram cpu_offload and local DP sharing enabled")
@@ -1579,7 +1580,11 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 local_comm_res=remote_engram.local_comm_res,
                 timeout_seconds=remote_engram.timeout_seconds,
             )
-            if len(remote_engram.endpoints) > 1:
+            if remote_engram.transport == "memfabric":
+                from .engram.shared_pool import MemFabricReader
+
+                remote_reader = MemFabricReader(self.engram_weight_root, remote_engram, capacity)
+            elif len(remote_engram.endpoints) > 1:
                 remote_reader = ShardedRemoteReader(self.engram_weight_root, remote_engram.endpoints, **reader_kwargs)
             else:
                 remote_reader = RemoteReader(self.engram_weight_root, remote_engram.endpoints[0], **reader_kwargs)
@@ -1590,7 +1595,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         self._engram_edp_buffer: EngramEpdBuffer | None = None
         self._engram_use_packed_wkv = False
         shared_pool_endpoint = (
-            shared_config.endpoints if shared_config is not None and shared_config.backend == "a3" else None
+            shared_config.endpoints if shared_config is not None and not shared_config.uses_remote_reader else None
         )
         shared_pool_identity = None
         if shared_pool_endpoint:
@@ -2090,16 +2095,18 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
 
     def can_capture_engram_producer(self) -> bool:
         """Capture supported MRV2 slotless lookup paths inside the graph."""
+        reader = getattr(self, "_engram_remote_reader", None)
+        device_reader = getattr(reader, "supports_graph_capture", False)
         return (
             self.has_engram
-            and getattr(self, "_engram_remote_reader", None) is None
+            and (reader is None or device_reader)
             and (self._engram_overlap_enabled or self._engram_edp_buffer is not None)
             and self.engram_hash is not None
             and not self.engram_hash.use_slot_cache
             and not self.use_sequence_parallel
             and get_pp_group().world_size == 1
             and all(
-                (table.dp_size == 1 and (table.tp_size == 1 or self.engram_offload_pool is not None))
+                (table.dp_size == 1 and (table.tp_size == 1 or self.engram_offload_pool is not None or device_reader))
                 or (
                     table.tp_size == 1
                     and self._engram_edp_buffer is not None
@@ -2659,9 +2666,9 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         self.use_flashmla = vllm_config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
         self.quant_config = quant_config
         shared_config = get_ascend_config().shared_engram
-        self.filter_unused_checkpoint_weights = isinstance(
-            shared_config, SharedEngramConfig
-        ) and shared_config.backend in ("a2", "a5")
+        self.filter_unused_checkpoint_weights = (
+            isinstance(shared_config, SharedEngramConfig) and shared_config.uses_remote_reader
+        )
         # A5's packaged cache operators are qualified for eager prefill and
         # full-graph decode. Runtime NONE must bypass the compiled model rather
         # than entering a piecewise torch.compile path.

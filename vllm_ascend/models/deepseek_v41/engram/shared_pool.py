@@ -11,6 +11,7 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from .partition import partition_units
@@ -373,6 +374,69 @@ class SharedPoolOwner:
             self.closed = True
         self._listener.close()
         self._thread.join(timeout=1)
+
+
+class MemFabricReader:
+    """Bind vLLM table metadata and the existing packed-row decoder to MemFabric."""
+
+    def __init__(self, model, config, capacity):
+        from memfabric_hybrid.row_store.engram import EngramReader
+
+        self.reader = EngramReader(
+            model,
+            config.endpoints,
+            decode=self._decode,
+            capacity=capacity,
+            listen_port=config.listen_port,
+            timeout_seconds=config.timeout_seconds,
+        )
+        logging.getLogger(__name__).info(
+            "MemFabric Engram reader ready, device=%s, graph_capture=%s",
+            self.reader.device,
+            self.reader.supports_graph_capture,
+        )
+
+    @staticmethod
+    def _decode(src, out, count, spec):
+        from vllm_ascend.ops.triton.engram_lookup import dequantize_packed_engram
+
+        dequantize_packed_engram(src, out, count, spec["row_bytes"], spec["scale_dtype"], spec.get("code_dtype", "I8"))
+
+    @property
+    def supports_graph_capture(self):
+        return self.reader.supports_graph_capture
+
+    def copy_hashes(self, indices, head_start, local_heads):
+        return self.reader.local_ids(indices, head_start, local_heads)
+
+    def _key(self, table):
+        name = table._checkpoint_key.split(".")[1]
+        if self.reader.metadata["tables"][name]["rows"] != table.num_embeddings:
+            raise ValueError("remote Engram row count differs from model")
+        return name
+
+    @staticmethod
+    def _mask_staged_ids(table, ids):
+        owned = (ids >= table.vocab_start_idx) & (ids < table.vocab_end_idx)
+        return np.where(owned, ids, -1)
+
+    def lookup_layers(self, tables, gathered, cpu_hashes):
+        keys = [self._key(table) for table in tables]
+        if isinstance(cpu_hashes, np.ndarray):
+            cpu_hashes = np.stack(
+                [self._mask_staged_ids(table, cpu_hashes[:, i]) for i, table in enumerate(tables)], axis=1
+            )
+        return self.reader.lookup_layers(keys, cpu_hashes)
+
+    def lookup(self, table, indices, out, *, cpu_ids=None):
+        if cpu_ids is None:
+            cpu_ids = self.reader.local_ids(indices, table.head_start, table.part_n_hash_cols)
+        if isinstance(cpu_ids, np.ndarray):
+            cpu_ids = self._mask_staged_ids(table, cpu_ids)
+        self.reader.lookup(self._key(table), cpu_ids, out)
+
+    def close(self):
+        self.reader.close()
 
 
 class SharedPoolClient:

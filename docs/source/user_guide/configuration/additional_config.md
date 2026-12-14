@@ -140,6 +140,11 @@ Choose at most one pool, with `cpu_offload=true`:
   available. Optional `timeout_seconds` controls the owner control-socket
   connection and RPC timeout. When omitted, existing A2/A5 (120 seconds) and
   A3 (30 seconds) defaults are preserved. It is not a pool readiness deadline.
+  The default transport uses HIXL on A2/A5 and BM on A3. For DeepSeek V4.1,
+  set only `transport: "memfabric"` to select [independent MemFabric owners](../feature_guide/shared_engram_rdma.md#memfabric-independent-owners).
+  The detected hardware remains the backend. This reader requires node-local DP sharing,
+  defaults to a 120-second timeout, and does not accept `library_path` or `local_comm_res`.
+  A5 hardware validation is pending.
 
 ```bash
 # Local Host UVA, without a shared pool:
