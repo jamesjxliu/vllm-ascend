@@ -1339,6 +1339,10 @@ class AscendSharedExperts:
             self._a8_int_fused_activation_supported = True
             return True
 
+        if not get_current_hardware_profile().supports(HardwareCapability.SHARED_EXPERT_INT8_DEQUANT_SWIGLU):
+            self._a8_int_fused_activation_supported = False
+            return False
+
         gate_up_proj = self.layer.gate_up_proj
         width = getattr(gate_up_proj, "output_size_per_partition", None)
         if width is None:

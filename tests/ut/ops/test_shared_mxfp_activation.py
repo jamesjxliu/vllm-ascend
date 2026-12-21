@@ -69,6 +69,8 @@ class TestSharedMXFPActivation(unittest.TestCase):
             ops=SimpleNamespace(_C_ascend=SimpleNamespace(npu_swiglu_group_quant=self.fused)),
         )
         self.namespace: dict[str, Any] = {
+            "HardwareCapability": SimpleNamespace(SHARED_EXPERT_INT8_DEQUANT_SWIGLU=object()),
+            "get_current_hardware_profile": Mock(),
             "torch": self.torch,
             "QuantType": self.quant,
             "Enum": Enum,
@@ -204,6 +206,13 @@ class TestSharedMXFPActivation(unittest.TestCase):
                 self.assertEqual(self.run_mlp(), 7)
                 self.fused.assert_called_once()
                 self.executor.apply_activation.assert_not_called()
+
+    def test_int8_swiglu_requires_hardware_support(self):
+        profile = self.namespace["get_current_hardware_profile"].return_value
+        profile.supports.return_value = False
+        self.executor.quant_type = self.quant.W8A8
+        self.assertEqual(self.executor._select_mlp_path(), self.paths.LINEAR_WRAPPER)
+        profile.supports.assert_called_once_with(self.namespace["HardwareCapability"].SHARED_EXPERT_INT8_DEQUANT_SWIGLU)
 
     def test_existing_quantization_dispatch_is_preserved(self):
         expected = {
