@@ -304,6 +304,7 @@ class TestW8A8FusedMoEMethod(unittest.TestCase):
 class TestW4A8SituPath(unittest.TestCase):
     def test_situ_gmm1_uses_per_channel_scale_layout(self):
         method = AscendW4A8DynamicFusedMoEMethod.__new__(AscendW4A8DynamicFusedMoEMethod)
+        method.use_nd_gmm = False
         method.use_expert_weight_list = False
         layer = SimpleNamespace(
             w13_weight=torch.randn(1, 8, 16),

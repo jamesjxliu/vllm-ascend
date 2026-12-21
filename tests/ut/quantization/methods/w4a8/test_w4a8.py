@@ -189,6 +189,7 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.torch_npu.npu_format_cast")
     @patch("torch.Tensor.npu", new=lambda self: self, create=True)
     def test_process_weights_after_loading(self, mock_format_cast):
+        self.quant_method.use_nd_gmm = False
         mock_format_cast.side_effect = identity
         layer = self.build_layer()
         self.quant_method.process_weights_after_loading(layer)
@@ -208,6 +209,25 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         weight_views = self.quant_method.get_eplb_weight_views(list_layer)
         self.assertIs(weight_views[0], list_layer.w13_weight_list)
         self.assertIs(weight_views[-1], list_layer.w2_scale_bias_list)
+
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config", new=lambda: None)
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.use_cann_megamoe", new=lambda _: False)
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.torch_npu.npu_format_cast")
+    @patch("torch.Tensor.npu", new=lambda self: self, create=True)
+    def test_modelslim_nd_gmm(self, mock_format_cast):
+        self.quant_method.use_nd_gmm = True
+        self.input_size = 256
+        self.output_size = 512
+        layer = self.build_layer()
+        self.quant_method.process_weights_after_loading(layer)
+        mock_format_cast.assert_not_called()
+        self.assertFalse(self.quant_method.supports_fused_activation("silu"))
+        self.assertEqual(layer.w13_weight_scale.shape, (self.experts, 2, 512))
+        self.assertEqual(layer.w2_weight_scale.shape, (self.experts, 1, 512))
+        for scale in (layer.w13_weight_scale, layer.w2_weight_scale):
+            self.assertTrue(scale.is_contiguous())
+            self.assertEqual(scale.dtype, torch.int64)
+            self.assertTrue(torch.all(scale == 0x3F800000))
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config", new=lambda: None)
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.use_cann_megamoe", new=lambda _: False)

@@ -139,6 +139,9 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         # Only per-channel W4A8 is supported, this parameter will be removed soon.
         self.is_per_channel_weight = True
         self.quant_method = vllm_config.quant_config.get_name()
+        self.use_nd_gmm = self.quant_method == ASCEND_QUANTIZATION_METHOD and get_current_hardware_profile().supports(
+            HardwareCapability.W4A8_GMM_ND_GROUP_256
+        )
         self.tp_size = (
             1 if vllm_config.parallel_config.enable_expert_parallel else get_tensor_model_parallel_world_size()
         )
@@ -317,10 +320,9 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             self.process_weights_after_loading_compressed_tensors(layer)
         else:
             self.process_weights_after_loading_modelslim(layer)
-        # The W4A8 MoE kernels require NZ, including in batch-invariant mode.
-        # Keep this operator requirement local; other weights retain their policy.
-        layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, ACL_FORMAT_FRACTAL_NZ)
-        layer.w2_weight.data = torch_npu.npu_format_cast(layer.w2_weight.data, ACL_FORMAT_FRACTAL_NZ)
+        if not self.use_nd_gmm:
+            layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, ACL_FORMAT_FRACTAL_NZ)
+            layer.w2_weight.data = torch_npu.npu_format_cast(layer.w2_weight.data, ACL_FORMAT_FRACTAL_NZ)
         tensor_names = (
             "w13_weight",
             "w2_weight",
@@ -510,7 +512,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         )
 
     def supports_fused_activation(self, activation: MoEActivation | str) -> bool:
-        if not super().supports_fused_activation(activation):
+        if self.use_nd_gmm or not super().supports_fused_activation(activation):
             return False
         if MoEActivation(activation) == MoEActivation.SITU:
             return get_current_hardware_profile().supports(HardwareCapability.GMM1_SITU_QUANT_MSD)
@@ -560,14 +562,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         w1, w1_scale, _, _ = self._get_mlp_weights(layer)
         bias1, _ = self._get_mlp_scale_bias(layer)
         group_list, group_list_type = self._maybe_convert_group_list(mlp_compute_input)
-        # W4A8 only supports per-channel weights (is_per_channel_weight is
-        # always True), so the A8W4 gmm scale must always be in [E, 1, N]
-        # layout (unsqueeze -2); otherwise the kernel tiling treats the
-        # flattened per-channel scale as the quant group count and computes
-        # out-of-bounds memory addresses. The scale dtype is already unified
-        # by _process_scale() at load time, so unsqueeze(-2) (a zero-copy
-        # view) is the only runtime work needed here.
-        scale = [item.unsqueeze(-2) for item in w1_scale]
+        scale = w1_scale if self.use_nd_gmm else [item.unsqueeze(-2) for item in w1_scale]
         hidden_states = torch_npu.npu_grouped_matmul(
             x=[hidden_states],
             weight=w1 if isinstance(w1, list) else [w1],
@@ -607,9 +602,13 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         layer.w13_weight.data = transpose_expert_weight_last_two_dims(layer.w13_weight.data)
         layer.w2_weight.data = transpose_expert_weight_last_two_dims(layer.w2_weight.data)
 
-        # Keep w2's scale unsqueezed for npu_grouped_matmul.
-        layer.w13_weight_scale.data = self.w13_scale_to_runtime(layer.w13_weight_scale.data).npu()
-        layer.w2_weight_scale.data = self._process_scale(layer.w2_weight_scale.data).npu()
+        if self.use_nd_gmm:
+            for weight, scale in ((layer.w13_weight, layer.w13_weight_scale), (layer.w2_weight, layer.w2_weight_scale)):
+                groups = weight.shape[1] // 256
+                scale.data = self._process_scale(scale.data).expand(-1, groups, -1).contiguous().npu()
+        else:
+            layer.w13_weight_scale.data = self.w13_scale_to_runtime(layer.w13_weight_scale.data).npu()
+            layer.w2_weight_scale.data = self._process_scale(layer.w2_weight_scale.data).npu()
 
         layer.w13_scale_bias.data = self.reduce_scale_bias_modelslim(layer.w13_scale_bias.data)
         layer.w2_scale_bias.data = self.reduce_scale_bias_modelslim(layer.w2_scale_bias.data)
