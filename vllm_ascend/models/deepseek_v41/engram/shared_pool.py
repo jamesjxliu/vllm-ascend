@@ -382,13 +382,13 @@ class MemFabricReader:
     def __init__(self, model, config, capacity):
         from memfabric_hybrid.row_store.engram import EngramReader
 
+        timeout = {} if config.timeout_seconds is None else {"timeout_seconds": config.timeout_seconds}
         self.reader = EngramReader(
             model,
             config.endpoints,
             decode=self._decode,
             capacity=capacity,
-            listen_port=config.listen_port,
-            timeout_seconds=config.timeout_seconds,
+            **timeout,
         )
         logging.getLogger(__name__).info(
             "MemFabric Engram reader ready, device=%s, graph_capture=%s",

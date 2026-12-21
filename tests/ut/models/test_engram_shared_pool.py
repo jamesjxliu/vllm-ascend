@@ -1119,7 +1119,8 @@ def test_partial_lease_close_releases_remaining_owners(pool_module, monkeypatch)
     assert client.closed
 
 
-def test_memfabric_reader_forwards_local_heads_and_preserves_layer_order(pool_module, monkeypatch):
+@pytest.mark.parametrize("timeout", [None, 44])
+def test_memfabric_reader_forwards_local_heads_and_preserves_layer_order(pool_module, monkeypatch, timeout):
     import numpy as np
 
     tables = [
@@ -1135,9 +1136,9 @@ def test_memfabric_reader_forwards_local_heads_and_preserves_layer_order(pool_mo
         metadata = {"tables": {k: {"rows": 100} for k in ("1", "14")}}
         device = 0
 
-        def __init__(self, model, endpoints, **kwargs):
+        def __init__(self, model, endpoints, *, decode, capacity, timeout_seconds=240):
             assert model == "model" and endpoints == ["owner:1", "owner:2"]
-            assert kwargs["capacity"] == 98304 and kwargs["timeout_seconds"] == 44
+            assert capacity == 98304 and timeout_seconds == (240 if timeout is None else timeout)
 
         def lookup_layers(self, keys, ids):
             calls.append((keys, ids))
@@ -1150,7 +1151,7 @@ def test_memfabric_reader_forwards_local_heads_and_preserves_layer_order(pool_mo
     monkeypatch.setattr(module, "EngramReader", Reader, raising=False)
     monkeypatch.setitem(sys.modules, module.__name__, module)
     config = SharedEngramConfig(
-        backend="a3", transport="memfabric", endpoints=["owner:1", "owner:2"], timeout_seconds=44
+        backend="a3", transport="memfabric", endpoints=["owner:1", "owner:2"], timeout_seconds=timeout
     )
     reader = pool_module.MemFabricReader("model", config, 98304)
     assert reader.supports_graph_capture
