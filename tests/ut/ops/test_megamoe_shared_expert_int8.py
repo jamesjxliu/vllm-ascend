@@ -174,7 +174,9 @@ def test_collect_int8_payload_matches_routed_scale_dtype() -> None:
         weight_scale=SimpleNamespace(data=torch.full((4096,), 0.0078125)),
         quant_method=SimpleNamespace(quant_type=QuantType.W8A8),
     )
-    runner._collect_megamoe_shared_weight("w1", linear)
+    with patch(f"{_MODULE}.torch_npu.npu_format_cast", return_value=linear.weight.data) as format_cast:
+        runner._collect_megamoe_shared_weight("w1", linear)
+    format_cast.assert_called_once_with(linear.weight.data, shared_experts_module.ACL_FORMAT_FRACTAL_NZ)
 
     scale = runner._megamoe_shared_parts["w1_scale"]
     assert scale.dtype is torch.int64
